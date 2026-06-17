@@ -41,13 +41,22 @@ class ContentCoordinator {
   }
 
   private evaluateRouteSafety(): void {
-    const currentEventId = this.extractEventId();
+    const host = window.location.hostname;
     const path = window.location.pathname;
-    const isEventPage = path.includes('/live/') || path.includes('/event/') || path.includes('/video/');
+    const currentEventId = this.extractEventId();
+
+    let isEventPage = false;
+
+    if (host.includes('setantasports.com')) {
+      isEventPage = path.includes('/live/') || path.includes('/event/') || path.includes('/video/');
+    } else if (host.includes('megogo.net')) {
+      const isWatchSection = path.includes('/sport') || path.includes('/live') || path.includes('/tv') || path.includes('/player');
+      const isPreviewSection = /\/(view|movie|show|details)\//i.test(path);
+      isEventPage = isWatchSection && !isPreviewSection;
+    }
 
     if (isEventPage && currentEventId) {
       if (this.activeEventId === currentEventId) {
-        // Prevent duplicate execution on identical event spaces
         return;
       }
       this.cleanupActiveProtection();
@@ -69,7 +78,6 @@ class ContentCoordinator {
       this.shieldLayer.removeCurtain();
       this.shieldLayer = null;
     }
-    // Deep sweep to wipe out dangling or orphaned visual layers from the DOM
     const orphans = document.querySelectorAll('#ns-curtain-layer');
     orphans.forEach(el => el.parentNode?.removeChild(el));
   }
@@ -90,7 +98,6 @@ class ContentCoordinator {
     }
 
     this.mediaFinder.findActivePlayer(async (playerRef: PlayerRef) => {
-      // Clear checking timers if a higher-confidence video node takes over tracking focus
       if (this.stateCheckInterval) {
         window.clearInterval(this.stateCheckInterval);
         this.stateCheckInterval = null;
@@ -98,8 +105,6 @@ class ContentCoordinator {
       
       const media = playerRef.videoElement;
       let checkCount = 0;
-
-      // Force immediate absolute mute initialization on the target node
       media.muted = true;
 
       this.stateCheckInterval = window.setInterval(() => {
@@ -108,21 +113,22 @@ class ContentCoordinator {
           return;
         }
 
-        // Reinforce mute adjustments throughout checking loops
         media.muted = true;
 
-        const isReadyToSeek = media.readyState >= 1 || (media.seekable && media.seekable.length > 0) || media.duration > 0;
+        // Ensure streaming metrics have moved clear of zero values before executing seeks
+        const isActivelyStreaming = media.currentTime > 0.1 && media.readyState >= 2;
+        const hasSeekableRanges = media.seekable && media.seekable.length > 0;
 
-        if (isReadyToSeek) {
-          if (this.stateCheckInterval) window.clearInterval(this.stateCheckInterval);
+        if (isActivelyStreaming && hasSeekableRanges) {
+          window.clearInterval(this.stateCheckInterval!);
           this.stateCheckInterval = null;
           this.executeSafeRewind(playerRef);
         }
 
-        if (checkCount++ > 40) { // 20-second initialization boundary window
-          if (this.stateCheckInterval) window.clearInterval(this.stateCheckInterval);
+        if (checkCount++ > 50) {
+          window.clearInterval(this.stateCheckInterval!);
           this.stateCheckInterval = null;
-          this.handleRewindUnavailable("Initialization timeout - stream synchronization pending.");
+          this.handleRewindUnavailable("Initialization timeout - stream timeline pending.");
         }
       }, 500);
     });
@@ -133,7 +139,7 @@ class ContentCoordinator {
     const trackingId = this.activeEventId;
 
     try {
-      let targetSeekTime = 0;
+      let targetSeekTime = -1;
 
       if (this.config.autoResumeEnabled && trackingId) {
         const savedSession = await ExtensionStorage.getSession(trackingId);
@@ -143,58 +149,124 @@ class ContentCoordinator {
         }
       }
 
-      if (!this.config.autoRewindEnabled) {
+      if (!this.config.autoRewindEnabled && targetSeekTime === -1) {
         media.muted = false;
         if (this.shieldLayer) this.shieldLayer.removeCurtain();
         return;
       }
 
       let attempts = 0;
-      const maxAttempts = 15;
+      const maxAttempts = 40;
 
       const performSeekOperation = () => {
         if (!media || !document.contains(media)) return;
-        
+
+        // Force a strict pause boundary state to break out of internal live-sync timers
+        media.pause();
+        media.muted = true;
+
         let earliestTime = 0;
+        let latestTime = 0;
+        
         if (media.seekable && media.seekable.length > 0) {
           earliestTime = media.seekable.start(0);
+          latestTime = media.seekable.end(0);
         }
 
-        const finalSeekTarget = targetSeekTime > earliestTime ? targetSeekTime : earliestTime;
-
-        // Verify if timeline features are bounded to linear streams lacking DVR histories
-        const isLiveOnlyWithoutDVR = media.seekable && media.seekable.length > 0 && 
-                                     (media.seekable.end(0) - media.seekable.start(0) < 5) && 
-                                     !media.duration;
-
-        if (isLiveOnlyWithoutDVR) {
+        if (latestTime > 0 && (latestTime - earliestTime < 15) && !media.duration) {
           this.handleRewindUnavailable("Watch from Beginning is not available for this live broadcast.");
           return;
         }
 
+        const safeStartTarget = earliestTime + 2.0;
+        const finalSeekTarget = targetSeekTime > safeStartTarget ? targetSeekTime : safeStartTarget;
+
         media.currentTime = finalSeekTarget;
-        
+        attempts++;
+
         setTimeout(() => {
           const delta = Math.abs(media.currentTime - finalSeekTarget);
-          if (delta <= 3.0 || media.currentTime === earliestTime) {
+          
+          if (delta <= 4.0) {
+            // PASS TO PASSIVE MONITOR: Verify that the playhead holds its position without snapping back
+            this.verifySeekStability(media, finalSeekTarget, trackingId);
+          } else if (attempts < maxAttempts) {
+            performSeekOperation();
+          } else {
+            this.handleRewindUnavailable("Automatic rewind failed. Live timeline constraints enforced.");
+          }
+        }, 200);
+      };
+
+      performSeekOperation();
+
+    } catch (err) {
+      this.handleRewindUnavailable("Timeline sync error encountered.");
+    }
+  }
+
+  private verifySeekStability(media: HTMLVideoElement, expectedTime: number, trackingId: string | null): void {
+    let checkTicks = 0;
+    const totalRequiredTicks = 15; // Requires 1.5 seconds of clean, un-interrupted position verification
+    
+    // Safety flag block preventing duplicate overlapping monitor ticks
+    if ((media as any).__ns_verifying) return;
+    (media as any).__ns_verifying = true;
+
+    this.updateMessage("Verifying buffer alignment stability...");
+
+    const verificationInterval = window.setInterval(() => {
+      if (!media || !document.contains(media)) {
+        window.clearInterval(verificationInterval);
+        return;
+      }
+
+      const delta = Math.abs(media.currentTime - expectedTime);
+
+      // CATCH SNAP-BACK: If the streaming library forces a live snap, catch it and force a re-seek
+      if (delta > 10.0) {
+        window.clearInterval(verificationInterval);
+        (media as any).__ns_verifying = false;
+        this.logDebug("Snap-back caught! Restarting rewind logic loop boundaries.");
+        
+        const playerRef: PlayerRef = { videoElement: media, type: 'unknown' };
+        this.executeSafeRewind(playerRef);
+        return;
+      }
+
+      // Maintain explicit player pause states during monitoring actions
+      if (!media.paused) media.pause();
+      media.muted = true;
+
+      checkTicks++;
+      if (checkTicks >= totalRequiredTicks) {
+        window.clearInterval(verificationInterval);
+        (media as any).__ns_verifying = false;
+        
+        // Handshake Verified: Start video playback safely
+        media.play().then(() => {
+          setTimeout(() => {
             media.muted = false;
             if (this.shieldLayer) {
               this.shieldLayer.removeCurtain();
               this.shieldLayer = null;
             }
             this.establishSessionBackupCycle(media, trackingId);
-          } else if (attempts < maxAttempts) {
-            attempts++;
-            performSeekOperation();
-          } else {
-            this.handleRewindUnavailable("Automatic rewind failed to synchronize timeline window.");
+          }, 300);
+        }).catch(() => {
+          media.muted = false;
+          if (this.shieldLayer) {
+            this.shieldLayer.removeCurtain();
+            this.shieldLayer = null;
           }
-        }, 400);
-      };
+        });
+      }
+    }, 100);
+  }
 
-      performSeekOperation();
-    } catch (err) {
-      this.handleRewindUnavailable("Timeline sync error encountered.");
+  private updateMessage(text: string): void {
+    if (this.shieldLayer) {
+      this.shieldLayer.updateMessage(text);
     }
   }
 
@@ -218,13 +290,21 @@ class ContentCoordinator {
     window.setInterval(() => {
       if (media && !media.paused && media.currentTime > 0 && this.activeEventId === eventId) {
         ExtensionStorage.saveSession(eventId, Math.floor(media.currentTime));
-      }
-    }, 30000);
+      }    }, 30000);
   }
 
   private extractEventId(): string | null {
-    const contextMatch = window.location.pathname.match(/\/(live|event|video)\/([a-zA-Z0-9_-]+)/);
-    return contextMatch ? contextMatch[2] : null;
+    const host = window.location.hostname;
+    const path = window.location.pathname;
+
+    if (host.includes('setantasports.com')) {
+      const contextMatch = path.match(/\/(live|event|video)\/([a-zA-Z0-9_-]+)/);
+      return contextMatch ? contextMatch[2] : null;
+    } else if (host.includes('megogo.net')) {
+      const segments = path.split('/').filter(Boolean);
+      return segments.length > 0 ? segments[segments.length - 1] : 'megogo_stream';
+    }
+    return null;
   }
 
   private registerUrlObserver(): void {
