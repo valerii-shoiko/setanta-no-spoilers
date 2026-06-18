@@ -1,17 +1,26 @@
 {
   "manifest_version": 3,
-  "name": "Setanta Sports No-Spoilers",
-  "version": "1.0.0",
-  "description": "Provides a completely spoiler-free sports streaming experience on Setanta Sports.",
-  "permissions": ["storage", "activeTab"],
-  "host_permissions": ["*://*.setantasports.com/*"],
+  "name": "Sports Streaming No-Spoilers",
+  "version": "1.2.0",
+  "description": "Provides a completely spoiler-free sports streaming experience on Setanta Sports and MEGOGO.",
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "*://*.setantasports.com/*",
+    "*://*.megogo.net/*"
+  ],
   "background": {
     "service_worker": "src/background/index.js",
     "type": "module"
   },
   "content_scripts": [
     {
-      "matches": ["*://*.setantasports.com/*"],
+      "matches": [
+        "*://*.setantasports.com/*",
+        "*://*.megogo.net/*"
+      ],
       "js": ["src/content/index.js"],
       "run_at": "document_start",
       "all_frames": true

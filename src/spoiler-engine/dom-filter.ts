@@ -9,30 +9,39 @@ export class DomFilter {
     this.settings = settings;
   }
 
-// Inside src/spoiler-engine/dom-filter.ts, change your start() method to:
-public start(): void {
-  if (!this.settings.spoilerProtectionEnabled) return;
+  public start(): void {
+    if (!this.settings.spoilerProtectionEnabled) return;
 
-  // Use documentElement (html tag) if body hasn't loaded yet
-  const targetRoot = document.body || document.documentElement;
-  
-  this.processMutatedNode(targetRoot as HTMLElement);
+    // RULE: If we are on a MEGOGO preview/details sheet page, do not engage blurring
+    if (this.isMegogoPreviewPage()) {
+      this.clearModifications();
+      return;
+    }
 
-  this.observer = new MutationObserver((mutations) => {
-    for (const mutation of mutations) {
-      for (const node of mutation.addedNodes) {
-        if (node.nodeType === Node.ELEMENT_NODE) {
-          this.processMutatedNode(node as HTMLElement);
+    const targetRoot = document.body || document.documentElement;
+    this.processMutatedNode(targetRoot as HTMLElement);
+
+    this.observer = new MutationObserver((mutations) => {
+      // Re-evaluate on dynamic SPA route changes
+      if (this.isMegogoPreviewPage()) {
+        this.clearModifications();
+        return;
+      }
+
+      for (const mutation of mutations) {
+        for (const node of mutation.addedNodes) {
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            this.processMutatedNode(node as HTMLElement);
+          }
         }
       }
-    }
-  });
+    });
 
-  this.observer.observe(targetRoot, {
-    childList: true,
-    subtree: true
-  });
-}
+    this.observer.observe(targetRoot, {
+      childList: true,
+      subtree: true
+    });
+  }
 
   public stop(): void {
     if (this.observer) {
@@ -42,10 +51,29 @@ public start(): void {
     this.clearModifications();
   }
 
-  private processMutatedNode(root: HTMLElement): void {
-    if (!root) return;
+  // Identifies MEGOGO preview, movie, show description or generic metadata landing layouts
+  private isMegogoPreviewPage(): boolean {
+    const host = window.location.hostname;
+    if (!host.includes('megogo.net')) return false;
+
+    const path = window.location.pathname;
     
-    // Target inner thumbnails safely without ruining container click flows
+    // 1. URL Path Check: MEGOGO handles preview description pages via /view/, /movie/, /show/, /details/
+    const isPreviewRoute = /\/(view|movie|show|details|series)\//i.test(path);
+
+    // 2. Structural Layout Fallback Check: Check if a landing summary sheet component exists
+    const hasDetailsLayout = document.querySelector('.video-details') || 
+                             document.querySelector('.b-item-description') || 
+                             document.querySelector('.item-info');
+
+    return isPreviewRoute || !!hasDetailsLayout;
+  }
+
+  private processMutatedNode(root: HTMLElement): void {
+    // Prevent filtering if structural elements belong to a preview view layer
+    if (!root || this.isMegogoPreviewPage()) return;
+    
+    // 1. Process Graphic Thumbnails/Image Previews safely
     const assets = root.querySelectorAll('img, picture, [style*="background-image"]');
     assets.forEach((element) => {
       const htmlElement = element as HTMLElement;
@@ -54,11 +82,14 @@ public start(): void {
       }
     });
 
-    // Surgical inner text modifications leave original containers clickable
+    // 2. Process Text Nodes (Scores, Stats, Clocks) surgically inside inner elements
     const textualElements = root.querySelectorAll('span, p, div, h1, h2, h3, h4, strong, em');
     textualElements.forEach((element) => {
       const htmlElement = element as HTMLElement;
-      if (htmlElement.hasAttribute('data-spoiler-scrubbed') || htmlElement.children.length > 2) return;
+      
+      if (htmlElement.hasAttribute('data-spoiler-scrubbed') || htmlElement.children.length > 2) {
+        return;
+      }
 
       const contentText = htmlElement.innerText?.trim();
       if (!contentText) return;
@@ -87,13 +118,14 @@ public start(): void {
 
   private applyVisualMask(element: HTMLElement, targetType: 'visual' | 'text'): void {
     element.setAttribute('data-spoiler-scrubbed', 'true');
+    
     if (targetType === 'visual') {
       element.style.filter = 'blur(25px) grayscale(100%)';
       element.style.transition = 'filter 0.4s ease-in-out';
     } else {
       element.style.filter = 'blur(8px)';
       element.style.userSelect = 'none';
-      element.style.pointerEvents = 'auto'; // Ensures links remain interactive
+      element.style.pointerEvents = 'auto'; 
       element.style.backgroundColor = 'rgba(0, 0, 0, 0.15)';
       element.style.borderRadius = '3px';
     }
