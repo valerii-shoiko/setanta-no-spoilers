@@ -6,3 +6,5 @@
 7. Open the 'chrome://extensions/' in the browser
 8. Turn on the developer mode
 9. Click the 'Load unpacked' button and choose the 'dist' folder from the repository root folder
+
+Compatible with Setanta and Megogo
