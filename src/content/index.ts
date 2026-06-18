@@ -115,7 +115,6 @@ class ContentCoordinator {
 
         media.muted = true;
 
-        // Ensure streaming metrics have moved clear of zero values before executing seeks
         const isActivelyStreaming = media.currentTime > 0.1 && media.readyState >= 2;
         const hasSeekableRanges = media.seekable && media.seekable.length > 0;
 
@@ -161,7 +160,6 @@ class ContentCoordinator {
       const performSeekOperation = () => {
         if (!media || !document.contains(media)) return;
 
-        // Force a strict pause boundary state to break out of internal live-sync timers
         media.pause();
         media.muted = true;
 
@@ -170,16 +168,46 @@ class ContentCoordinator {
         
         if (media.seekable && media.seekable.length > 0) {
           earliestTime = media.seekable.start(0);
-          latestTime = media.seekable.end(0);
+          latestTime = media.seekable.end(media.seekable.length - 1);
+        } else {
+          latestTime = media.currentTime;
         }
 
-        if (latestTime > 0 && (latestTime - earliestTime < 15) && !media.duration) {
+        const totalBufferDuration = latestTime - earliestTime;
+
+        if (latestTime > 0 && (totalBufferDuration < 15) && !media.duration) {
           this.handleRewindUnavailable("Watch from Beginning is not available for this live broadcast.");
           return;
         }
 
-        const safeStartTarget = earliestTime + 2.0;
-        const finalSeekTarget = targetSeekTime > safeStartTarget ? targetSeekTime : safeStartTarget;
+        // Check if native UI controls can handle the seek interaction directly
+        if (targetSeekTime === -1 && this.tryTriggerNativeUiRewind()) {
+          this.logDebug("Native player UI rewind operation triggered successfully.");
+          this.verifySeekStability(media, media.currentTime, trackingId);
+          return;
+        }
+
+        // Default fallback to rolling buffer edge
+        let finalSeekTarget = earliestTime + 2.0;
+
+        if (targetSeekTime > finalSeekTarget) {
+          finalSeekTarget = targetSeekTime;
+        } else {
+          // EXTRACT FROM PLAYER UI: Look inside the active player components to isolate the target match boundary
+          const uiStartPoint = this.getStartPointFromPlayerUi(earliestTime, latestTime);
+          if (uiStartPoint !== null) {
+            finalSeekTarget = uiStartPoint;
+          } else {
+            // Secondary Wall-Clock Scraper Fallback if UI markers haven't fully initialized
+            const elapsedSeconds = this.getProgramElapsedSeconds();
+            if (elapsedSeconds !== null && latestTime > 0) {
+              const programStartTarget = latestTime - elapsedSeconds;
+              if (programStartTarget > earliestTime && programStartTarget < latestTime) {
+                finalSeekTarget = programStartTarget;
+              }
+            }
+          }
+        }
 
         media.currentTime = finalSeekTarget;
         attempts++;
@@ -188,7 +216,6 @@ class ContentCoordinator {
           const delta = Math.abs(media.currentTime - finalSeekTarget);
           
           if (delta <= 4.0) {
-            // PASS TO PASSIVE MONITOR: Verify that the playhead holds its position without snapping back
             this.verifySeekStability(media, finalSeekTarget, trackingId);
           } else if (attempts < maxAttempts) {
             performSeekOperation();
@@ -205,11 +232,101 @@ class ContentCoordinator {
     }
   }
 
+  // Scrapes Megogo's custom control bar nodes to pinpoint event boundaries
+  private getStartPointFromPlayerUi(earliestTime: number, latestTime: number): number | null {
+    const totalBuffer = latestTime - earliestTime;
+    if (totalBuffer <= 0) return null;
+
+    // APPROACH 1: Bounding Rect Timeline Segment Scraper
+    // Tracks individual show blocks directly mapped inside the continuous progress bar slider
+    const mainTimelineTrack = document.querySelector('[class*="timeline__track"], [class*="progress-track"], .player-timeline__main');
+    const activeShowSegment = document.querySelector('[class*="timeline__program_current"], [class*="segment_active"], [class*="current-program-marker"]');
+
+    if (mainTimelineTrack && activeShowSegment) {
+      const trackBounds = mainTimelineTrack.getBoundingClientRect();
+      const segmentBounds = activeShowSegment.getBoundingClientRect();
+      if (trackBounds.width > 0) {
+        const percentageOffset = (segmentBounds.left - trackBounds.left) / trackBounds.width;
+        const calculatedTarget = earliestTime + (percentageOffset * totalBuffer);
+        if (calculatedTarget >= earliestTime && calculatedTarget <= latestTime) {
+          this.logDebug(`Isolated starting frame from timeline slider segments: ${calculatedTarget}`);
+          return calculatedTarget;
+        }
+      }
+    }
+
+    // APPROACH 2: Active Player EPG Progress Percentage Decoder
+    // Locates mini progress bar lines embedded inside the active channel schedule overlays
+    const activeEpgCard = document.querySelector('[class*="epg-item_current"], [class*="program_active"], [class*="player-epg__item_active"], [class*="current-item"]');
+    if (activeEpgCard) {
+      const fillIndicator = activeEpgCard.querySelector('[class*="progress-bar__fill"], [class*="fill"], [class*="progress"], [style*="width"]');
+      if (fillIndicator) {
+        const widthStyle = (fillIndicator as HTMLElement).style.width || '';
+        const percentageFilled = parseFloat(widthStyle);
+
+        if (!isNaN(percentageFilled) && percentageFilled > 0 && percentageFilled <= 100) {
+          // Parse duration parameters if provided, otherwise estimate based on a standard 90-120 min sports broadcast block
+          let eventTotalDurationSeconds = 2 * 3600; // 2 hour baseline default fallback
+          const durationText = activeEpgCard.textContent?.match(/\b(\d+)\s*(?:мин|min)\b/i);
+          if (durationText) {
+            eventTotalDurationSeconds = parseInt(durationText[1], 10) * 60;
+          }
+
+          const elapsedSeconds = (percentageFilled / 100) * eventTotalDurationSeconds;
+          const calculatedTarget = latestTime - elapsedSeconds;
+          if (calculatedTarget >= earliestTime && calculatedTarget <= latestTime) {
+            this.logDebug(`Isolated starting point from internal player EPG filled ratio (${percentageFilled}%): ${calculatedTarget}`);
+            return calculatedTarget;
+          }
+        }
+      }
+    }
+
+    // APPROACH 3: Player Title Bar Elapsed Counter
+    // Extracts elapsed time readouts (e.g. "45:20") written inside active control tags
+    const elapsedControlText = document.querySelector('[class*="player-header__time-elapsed"], [class*="epg-time__elapsed"]');
+    if (elapsedControlText) {
+      const durationTokens = (elapsedControlText as HTMLElement).innerText?.trim().split(':');
+      if (durationTokens && durationTokens.length >= 2) {
+        const parsedMinutes = parseInt(durationTokens[0], 10);
+        const parsedSeconds = parseInt(durationTokens[1], 10);
+        const totalElapsedSeconds = (parsedMinutes * 60) + parsedSeconds;
+        if (totalElapsedSeconds > 0 && totalElapsedSeconds < 5 * 3600) {
+          return latestTime - totalElapsedSeconds;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  // Searches for a native click target that rewinds to the beginning of the program
+  private tryTriggerNativeUiRewind(): boolean {
+    const actionKeywords = ['сначала', 'спочатку', 'с начала', 'start over', 'watch from start', 'начать сначала'];
+    
+    // Query active layout elements that look like actionable control buttons
+    const structuralTargets = document.querySelectorAll('[class*="player"] button, [class*="player"] div, [class*="epg"] div, [class*="control"] button');
+    
+    for (const target of Array.from(structuralTargets)) {
+      const el = target as HTMLElement;
+      const textValue = el.innerText?.toLowerCase().trim() || '';
+      
+      if (textValue.length > 0 && actionKeywords.some(keyword => textValue === keyword || textValue.includes(keyword))) {
+        // Confirm it isn't a top-level unclickable heading block
+        if (el.tagName === 'BUTTON' || el.onclick || el.classList.contains('clickable') || window.getComputedStyle(el).cursor === 'pointer') {
+          this.logDebug(`Native UI rewind target isolated: "${textValue}". Simulating mouse interaction click event.`);
+          el.click();
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private verifySeekStability(media: HTMLVideoElement, expectedTime: number, trackingId: string | null): void {
     let checkTicks = 0;
-    const totalRequiredTicks = 15; // Requires 1.5 seconds of clean, un-interrupted position verification
+    const totalRequiredTicks = 15;
     
-    // Safety flag block preventing duplicate overlapping monitor ticks
     if ((media as any).__ns_verifying) return;
     (media as any).__ns_verifying = true;
 
@@ -223,8 +340,7 @@ class ContentCoordinator {
 
       const delta = Math.abs(media.currentTime - expectedTime);
 
-      // CATCH SNAP-BACK: If the streaming library forces a live snap, catch it and force a re-seek
-      if (delta > 10.0) {
+      if (delta > 15.0) {
         window.clearInterval(verificationInterval);
         (media as any).__ns_verifying = false;
         this.logDebug("Snap-back caught! Restarting rewind logic loop boundaries.");
@@ -234,7 +350,6 @@ class ContentCoordinator {
         return;
       }
 
-      // Maintain explicit player pause states during monitoring actions
       if (!media.paused) media.pause();
       media.muted = true;
 
@@ -243,7 +358,6 @@ class ContentCoordinator {
         window.clearInterval(verificationInterval);
         (media as any).__ns_verifying = false;
         
-        // Handshake Verified: Start video playback safely
         media.play().then(() => {
           setTimeout(() => {
             media.muted = false;
@@ -262,6 +376,48 @@ class ContentCoordinator {
         });
       }
     }, 100);
+  }
+
+  private getProgramElapsedSeconds(): number | null {
+    const now = new Date();
+    const timeRegex = /\b([01]?\d|2[0-3]):([0-5]\d)\b/;
+
+    const targetSelectors = [
+      '.video-details__time',
+      '.epg-item_current .epg-item__time',
+      '.epg-item_current',
+      '.player-epg__current-time',
+      '.schedule-time',
+      '.program-time',
+      '.player-header__desc',
+      '[class*="epg"] [class*="time"]',
+      '[class*="schedule"] [class*="time"]',
+      '.active [class*="time"]'
+    ];
+
+    for (const selector of targetSelectors) {
+      const el = document.querySelector(selector);
+      if (el) {
+        const text = (el as HTMLElement).innerText?.trim() || '';
+        const match = text.match(timeRegex);
+        if (match) {
+          const hours = parseInt(match[1], 10);
+          const minutes = parseInt(match[2], 10);
+          const startTime = new Date(now);
+          startTime.setHours(hours, minutes, 0, 0);
+
+          if (startTime.getTime() > now.getTime() && startTime.getHours() > 20 && now.getHours() < 4) {
+            startTime.setDate(startTime.getDate() - 1);
+          }
+
+          const elapsed = (now.getTime() - startTime.getTime()) / 1000;
+          if (elapsed > 0 && elapsed < 6 * 3600) {
+            return elapsed;
+          }
+        }
+      }
+    }
+    return null;
   }
 
   private updateMessage(text: string): void {
@@ -290,7 +446,8 @@ class ContentCoordinator {
     window.setInterval(() => {
       if (media && !media.paused && media.currentTime > 0 && this.activeEventId === eventId) {
         ExtensionStorage.saveSession(eventId, Math.floor(media.currentTime));
-      }    }, 30000);
+      }
+    }, 30000);
   }
 
   private extractEventId(): string | null {
